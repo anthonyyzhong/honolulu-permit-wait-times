@@ -1,10 +1,8 @@
 # Honolulu Residential Permit Wait Times and Plans Examiner Retention
 
-Anthony Zhong, University of Hawaii at Manoa. PLAN 495, Housing, Land, & Community (Professor Trey Gordner), Fall 2026.
-
 This project looks at why residential building permits in Honolulu take longer than they used to, and at one way to help: pairing a national certification for county building plans examiners with a pay raise.
 
-**Read the report:** open the website for this repository (Settings → Pages shows the address), or open `index.html`.
+**Read the report:** open the website for this repository (Settings → Pages shows the address), or download and open `index.html`.
 
 ## What's here
 
@@ -19,8 +17,6 @@ This project looks at why residential building permits in Honolulu take longer t
 City and County of Honolulu, *Building permits, January 1, 2005 – June 30, 2025*, on the city's open data site:
 https://catalog.data.gov/dataset/building-permits-january-1-2005-thru-december-31-2019
 
-The file is about 320 MB, too large for GitHub, so it is not included. To rerun the analysis, download it as `dpp_building_permits.csv`, put it in the same folder as `permit-analysis.Rmd`, and knit the file in RStudio.
-
 ## Limits
 
 - The data covers Honolulu only, and only records before the city's August 2025 switch to the HNL Build system.
@@ -29,4 +25,4 @@ The file is about 320 MB, too large for GitHub, so it is not included. To rerun 
 
 ## Citation
 
-Zhong, A. (2026). *Honolulu residential building permit wait times, 2019–2024* [Report and data analysis]. University of Hawaii at Manoa.
+Zhong, A. (2026). *Honolulu residential building permit wait times, 2019–2024* [Report and data analysis].
