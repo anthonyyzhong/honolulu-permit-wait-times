@@ -1,0 +1,911 @@
+---
+title: "Honolulu Residential Building Permit Wait Times, 2019–2024"
+subtitle: "Before the August 2025 switch to HNL Build"
+author: "Anthony Zhong, University of Hawaii at Manoa (PLAN 495)"
+date: "Last updated: `r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float:
+      collapsed: true
+    code_folding: hide
+    df_print: kable
+    mathjax: null
+---
+
+```{css, echo = FALSE}
+.main-container { max-width: 95%; }
+body { font-size: 18px; line-height: 1.6; }
+h1.title { font-size: 40px; }
+h4.author, h4.date { font-size: 20px; }
+h2 { font-size: 30px; margin-top: 36px; }
+h3 { font-size: 24px; }
+table { font-size: 17px; }
+caption { color: #333; font-weight: bold; text-align: left; font-size: 18px; }
+#TOC { font-size: 16px; }
+/* line up column headers with their numbers (Bootstrap forces headers left) */
+th[align="right"] { text-align: right; }
+th[align="center"] { text-align: center; }
+td[align="right"] { white-space: nowrap; }   /* keep "231 (216–247) *" on one line */
+/* boxed notes */
+.note { border-left: 5px solid #b03a2e; background: #fbefee; padding: 12px 18px; margin: 18px 0; }
+h3.subtitle { font-size: 24px; color: #555; }
+pre, pre code {
+  white-space: pre-wrap;
+  word-break: normal;
+  overflow-wrap: break-word;
+  font-size: 15px;
+  line-height: 1.5;
+}
+pre code span.co, pre code .hljs-comment {
+  color: #35536b !important;
+  font-style: normal !important;
+}
+
+/* TOC: indent whole sub-item, not just its first line */
+.tocify-subheader { text-indent: 0; }
+.tocify-subheader .tocify-item { padding-left: 30px; }
+/* TOC: even out wrapped lines to avoid a lone word */
+.tocify-item { text-wrap: balance; }
+```
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+options(knitr.kable.NA = "Not reported")   # blank cells in the source data
+
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(lubridate)
+})
+
+# Formatted table for the report.
+#   pct:     columns shown as percentages
+#   dollars: columns shown as dollars
+show_table <- function(df, caption = NULL, pct = NULL, dollars = NULL,
+                       col_names = NULL, digits = 0) {
+  df |>
+    mutate(across(any_of(c("issue_year", "app_year")), as.character),
+           across(any_of(pct), ~ scales::percent(.x, accuracy = 0.1)),
+           across(any_of(dollars), ~ scales::dollar(.x, accuracy = 1))) |>
+    knitr::kable(caption = caption, digits = digits,
+                 col.names = col_names %||% names(df),
+                 align = ifelse(map_lgl(df, is.numeric) | names(df) %in% c(pct, dollars),
+                                "r", "l"),
+                 format.args = list(big.mark = ","))
+}
+
+# Median with a 95% confidence range (order-statistic method; no
+# distribution assumed). Flags groups with fewer than `min_n` permits.
+median_ci <- function(x, conf = 0.95) {
+  x <- sort(x[!is.na(x)]); n <- length(x)
+  if (n < 10) return(c(NA_real_, NA_real_))
+  z  <- qnorm(1 - (1 - conf) / 2)
+  lo <- max(1, floor(n / 2 - z * sqrt(n) / 2))
+  hi <- min(n, ceiling(1 + n / 2 + z * sqrt(n) / 2))
+  c(x[lo], x[hi])
+}
+fmt_median <- function(x, min_n = 100) {
+  n <- sum(!is.na(x))
+  if (n == 0) return("–")
+  ci  <- median_ci(x)
+  out <- scales::comma(median(x, na.rm = TRUE))
+  if (!is.na(ci[1])) out <- paste0(out, " (", scales::comma(ci[1]), "–",
+                                   scales::comma(ci[2]), ")")
+  if (n < min_n) out <- paste0(out, " *")
+  out
+}
+
+pct  <- function(x) scales::percent(x, accuracy = 1)
+num  <- function(x) scales::comma(x, accuracy = 1)
+usd  <- function(x) scales::dollar(x, accuracy = 1)
+usdm <- function(x) scales::dollar(x / 1e6, accuracy = 0.1, suffix = " million")
+```
+
+```{r prep, include = FALSE, cache = TRUE}
+# ---- Load: read every column as text, then convert on purpose ----
+permits_raw <- read_csv("dpp_building_permits.csv",
+                        col_types = cols(.default = col_character()))
+
+# ---- Clean ----
+permits <- permits_raw |>
+  # Trim spaces and line breaks; turn empty strings into NA
+  mutate(across(everything(), ~ na_if(str_squish(.x), "")))
+
+# Find Y/N and Yes/No columns automatically, so none are missed
+is_flag <- function(x, yes, no) all(x %in% c(yes, no, NA)) && any(!is.na(x))
+yn_cols    <- names(permits)[map_lgl(permits, is_flag, "Y", "N")]
+yesno_cols <- names(permits)[map_lgl(permits, is_flag, "Yes", "No")]
+
+# Numbers stored as text ("$2,500.00", "1,348", "2,664.39")
+num_cols <- c("acceptedvalue", "estimatedvalueofwork", "bpfeescollected",
+              "bpfeecalculation", "totalfloorarea", "existingfloorarea",
+              "newfloorarea", "finalstories", "numroomsadd", "numroomsdel",
+              "numunitsadd", "numunitsdel", "statusid")
+
+to_date <- function(x) mdy(str_sub(x, 1, 10))   # drops any time stamp
+
+# Group the 19 review-type labels into a few readable routes
+route_group <- function(x) case_when(
+  is.na(x)                                ~ "Not reported",
+  x == "On-Line"                          ~ "Online (same day)",
+  str_detect(x, "ELECTRONIC PLAN REVIEW") ~ "Electronic plan review",
+  str_detect(x, "^Auto")                  ~ "Auto. approval (meaning unconfirmed)",
+  x == "Over the Counter"                 ~ "Over the counter",
+  str_detect(x, "Third Party")            ~ "Third-party review",
+  str_detect(x, "One[- ]Time")            ~ "One-time review",
+  TRUE                                    ~ "Other"
+)
+
+p <- permits |>
+  mutate(
+    across(all_of(yn_cols),    ~ .x == "Y"),
+    across(all_of(yesno_cols), ~ .x == "Yes"),
+    across(all_of(num_cols),   parse_number),
+    value       = estimatedvalueofwork,
+    fee         = bpfeescollected,
+    created     = to_date(createddate),
+    reviewed    = to_date(datereviewscompleted),
+    issued      = to_date(issuedate),
+    route       = route_group(processreviewtype),
+    statusdescription = fct_lump_min(factor(statusdescription), 100),
+    buildingpermittype = factor(buildingpermittype),
+    days_total  = as.numeric(issued - created),     # application to issuance
+    days_review = as.numeric(reviewed - created),   # city review time
+    days_pickup = as.numeric(issued - reviewed),    # after review: fees, pickup
+    issue_year  = year(issued),
+    app_year    = year(created),
+    work_type = case_when(
+      newbuilding                 ~ "New building",
+      addition | alteration       ~ "Addition/alteration",
+      repair                      ~ "Repair",
+      solar | electricalmeteronly ~ "Solar/electrical only",
+      TRUE                        ~ "Other"
+    ),
+    work_type = factor(work_type, levels = c("New building",
+      "Addition/alteration", "Repair", "Solar/electrical only", "Other"))
+  )
+
+# ---- Plain-language labels for coded columns ----
+# Construction types. The data mixes current International Building Code (IBC)
+# labels (IA, VB, ...) with older Uniform Building Code (UBC) labels (I F.R.,
+# VN, ...). Family meanings follow San Francisco DBI's definitions. UBC
+# suffixes are read from the label: F.R. = fire-resistive, N = non-rated,
+# H.T. = heavy timber.
+fam1 <- "Type I: fire-resistive, noncombustible (e.g., high-rises)"
+fam2 <- "Type II: noncombustible (e.g., steel-frame commercial)"
+fam3 <- "Type III: masonry walls, wood interior ('ordinary')"
+fam4 <- "Type IV: heavy timber"
+fam5 <- "Type V: wood frame (e.g., houses)"
+construction_lookup <- tribble(
+  ~code,         ~Family, ~`Fire protection`,                    ~`Code edition`,
+  "IA",          fam1,    "Highest (3-hour structural frame)",   "Current (IBC)",
+  "IB",          fam1,    "High (2-hour structural frame)",      "Current (IBC)",
+  "I F.R.",      fam1,    "Fire-resistive",                      "Older (UBC)",
+  "IIA",         fam2,    "Protected (1-hour rating)",           "Current (IBC)",
+  "IIB",         fam2,    "Unprotected (no rating)",             "Current (IBC)",
+  "II F.R.",     fam2,    "Fire-resistive",                      "Older (UBC)",
+  "II One-hour", fam2,    "Protected (1-hour rating)",           "Older (UBC)",
+  "II N",        fam2,    "Non-rated (no rating)",               "Older (UBC)",
+  "IIIA",        fam3,    "Protected (1-hour rating)",           "Current (IBC)",
+  "IIIB",        fam3,    "Unprotected (no rating)",             "Current (IBC)",
+  "III One-hour",fam3,    "Protected (1-hour rating)",           "Older (UBC)",
+  "III N",       fam3,    "Non-rated (no rating)",               "Older (UBC)",
+  "IV",          fam4,    "Large solid wood members",            "Current (IBC)",
+  "IV H.T.",     fam4,    "Large solid wood members",            "Older (UBC)",
+  "VA",          fam5,    "Protected (1-hour rating)",           "Current (IBC)",
+  "VB",          fam5,    "Unprotected (no rating)",             "Current (IBC)",
+  "V One-hour",  fam5,    "Protected (1-hour rating)",           "Older (UBC)",
+  "VN",          fam5,    "Non-rated (no rating)",               "Older (UBC)",
+  "(None)",      "Recorded as \"(None)\" in the source data", NA, NA
+)
+
+# Where the permit was issued. (?) = our reading, not confirmed by DPP.
+location_lookup <- tribble(
+  ~code,          ~Meaning,
+  "FMB",          "In person: Frank F. Fasi Municipal Building, DPP's main office in downtown Honolulu",
+  "On-Line",      "Online, issued instantly without plan review",
+  "Paid On-Line", "Online payment after review (?)",
+  "Kapolei",      "In person: DPP's Kapolei office (?)"
+)
+
+# Private 1-2 family dwellings: the work Building Plans Examiners review
+is_res <- function(d) d |>
+  filter(ownershipassessed == "01 - Private",
+         occupancygroupassessed %in% c("01 - Single Family", "02 - Two Family"))
+
+res <- p |> is_res() |>
+  filter(!is.na(issued), is.na(days_total) | days_total >= 0)
+
+plan <- res |> filter(route != "Online (same day)")   # needed some review
+
+# ---- DBEDT delay cost ----
+# cost = value x ((1 + r/365)^(days beyond 180) - 1); r = 4.9% (RLB index, 2023)
+r <- 0.049
+res <- res |>
+  mutate(delay_days = pmax(days_total - 180, 0),
+         delay_cost = value * ((1 + r / 365)^delay_days - 1))
+```
+
+```{r key-numbers, include = FALSE}
+y23 <- res |> filter(issue_year == 2023)
+eplan <- res |> filter(route == "Electronic plan review")
+eplan_med <- eplan |> group_by(issue_year) |>
+  summarise(med = median(days_total), rev = median(days_review, na.rm = TRUE),
+            pickup = median(days_pickup, na.rm = TRUE))
+med <- function(y, col = "med") eplan_med[[col]][eplan_med$issue_year == y]
+
+open_status <- c("Plans review in progress", "Start", "Working",
+                 "Permit approved to issue")
+apps_review <- p |>
+  is_res() |>
+  filter(route != "Online (same day)",
+         !(statusdescription %in% c("Denied", "Job Cancelled",
+                                    "Cancelled - No Plans Uploaded")))
+w180 <- function(y) with(filter(apps_review, app_year == y),
+                         mean(!is.na(issued) & days_total <= 180))
+open_on <- function(y) {
+  start <- as.Date(paste0(y, "-01-01"))
+  sum(apps_review$created < start &
+        (apps_review$issued >= start |
+           (is.na(apps_review$issued) &
+              apps_review$statusdescription %in% open_status)),
+      na.rm = TRUE)
+}
+
+adu_apps <- apps_review |> filter(accessorydwellingunitadu %in% TRUE)
+adu_w180 <- function(y) with(filter(adu_apps, app_year == y),
+                             mean(!is.na(issued) & days_total <= 180))
+adu_issued <- res |> filter(accessorydwellingunitadu %in% TRUE)
+
+k <- list(
+  adu_w180_19  = adu_w180(2019),
+  adu_w180_23  = adu_w180(2023),
+  adu_med19    = median(adu_issued$days_total[adu_issued$issue_year == 2019]),
+  adu_med24    = median(adu_issued$days_total[adu_issued$issue_year == 2024]),
+  adu_n24      = sum(adu_issued$issue_year == 2024),
+  w180_19      = w180(2019),
+  w180_23      = w180(2023),
+  open19       = open_on(2019),
+  open24       = open_on(2024),
+  open25       = open_on(2025),
+  n23          = nrow(y23),
+  online_share = mean(y23$route == "Online (same day)"),
+  n_plan23     = sum(y23$route != "Online (same day)"),
+  delayed23    = sum(y23$delay_days > 0, na.rm = TRUE),
+  cost23       = sum(y23$delay_cost, na.rm = TRUE),
+  per_day23    = sum(y23$delay_cost, na.rm = TRUE) / sum(y23$delay_days, na.rm = TRUE),
+  cost24       = sum(res$delay_cost[res$issue_year %in% 2024], na.rm = TRUE),
+  apps19       = p |> is_res() |> filter(app_year == 2019, route != "Online (same day)") |> nrow(),
+  apps23       = p |> is_res() |> filter(app_year == 2023, route != "Online (same day)") |> nrow(),
+  out19        = sum(res$issue_year %in% 2019 & res$route != "Online (same day)"),
+  out23        = sum(res$issue_year %in% 2023 & res$route != "Online (same day)"),
+  out24        = sum(res$issue_year %in% 2024 & res$route != "Online (same day)"),
+  over_wait23  = median(y23$days_total[y23$delay_days > 0], na.rm = TRUE),
+  over_past23  = median(y23$delay_days[y23$delay_days > 0], na.rm = TRUE),
+  alt_med23    = median(y23$days_total[y23$work_type == "Addition/alteration"]),
+  pending24    = p |> is_res() |>
+                   filter(is.na(issued), app_year == 2024,
+                          statusdescription == "Plans review in progress") |> nrow()
+)
+
+# One row per measure, one column per year, for the "At a glance" table
+glance_year <- function(y) {
+  d  <- res |> filter(issue_year == y)
+  ep <- d |> filter(route == "Electronic plan review")
+  late <- d |> filter(delay_days > 0)
+  c(num(nrow(d)),
+    pct(mean(d$route == "Online (same day)")),
+    pct(mean(d$route[d$work_type != "Solar/electrical only"] == "Online (same day)")),
+    num(sum(d$route != "Online (same day)")),
+    num(median(ep$days_total)),
+    num(nrow(ep)),
+    num(nrow(late)),
+    num(median(late$days_total)),
+    usdm(sum(d$delay_cost, na.rm = TRUE)))
+}
+glance <- tibble(
+  Measure = c("Residential permits issued",
+              "Share issued online the same day",
+              "Share issued online the same day, excluding solar/electrical-only work",
+              "Permits issued after some review",
+              "Typical wait, electronic plan review (median days)",
+              "Permits through electronic plan review",
+              "Permits that waited more than 180 days",
+              "Typical wait for those permits (median days)",
+              "Added construction cost from waits beyond 180 days (paid by applicants)"),
+  `2019` = glance_year(2019),
+  `2023` = glance_year(2023),
+  `2024` = glance_year(2024)
+)
+```
+
+## Summary
+
+::: {.note}
+**Time period: before HNL Build.** This data ends June 30, 2025. In August
+2025, DPP replaced its permitting system with HNL Build and introduced CivCheck,
+an AI tool that checks plans before they are submitted. CivCheck became
+required for eligible residential projects on September 1, 2026, and does not
+replace DPP's own plan review (DPP, 2026). This report does not measure waits
+under the new system. Early reporting is mixed: Civil Beat (June 2026) found
+residential waits shorter after the switch, but also that time spent in
+CivCheck is not counted in official processing times.
+:::
+
+**Scope: residential permits only.** These figures cover privately owned
+single-family and two-family homes, the work Building Plans Examiners in DPP's
+Customer Service Division review. They do not cover apartments, commercial
+buildings, or government projects. The data comes from the City and County of
+Honolulu's public building permit records (data.honolulu.gov, January 2005 –
+June 2025), and the 2023 totals match the state's published figures (DBEDT,
+2025, Table 6) exactly. This report accompanies a policy memo on Building
+Plans Examiner pay and certification.
+
+
+**In short:** most residential permits, largely for solar and electrical work, 
+are issued online instantly. The remaining  `r num(k$out24)` permits in 2024 
+required some review, and those are taking longer. On the main plan-review
+route, the typical permit waited `r num(med(2024))` days in 2024, up from 
+`r num(med(2019))` days in 2019. The data cannot show why. Possible contributors
+include complex codes and land-use rules,  staff vacancies and turnover, and 
+delays at other reviewing agencies. This report's limitation is that it does not 
+test these explanations. 
+
+```{r glance}
+glance |>
+  knitr::kable(caption = "At a glance: residential permits by year issued",
+               align = c("l", "r", "r", "r"))
+```
+
+"Typical wait" is the median: half of permits waited longer, half shorter.
+"Added construction cost" uses the state's method (DBEDT, 2025): for each day a
+permit waited beyond 180 days, the project's value (as estimated by the
+applicant) is raised by Honolulu's construction price increase, 4.9% a year
+(Rider Levett Bucknall index, via DBEDT). It counts only higher construction
+prices, so the full cost of waiting is higher. Details in
+[Cost of delay](#cost-of-delay).
+
+### What the data shows
+
+- **Most residential permits are instant; the wait falls on the rest.** In
+  2023, `r pct(k$online_share)` of the `r num(k$n23)` residential permits
+  issued were issued online the same day, mostly solar and electrical work.
+  The other `r num(k$n_plan23)` needed some form of review.
+- **Residential plan-review waits have grown each year since 2020.** The
+  typical (median) residential permit through electronic plan review waited
+  `r num(med(2019))` days in 2019, `r num(med(2020))` days in 2020, and
+  `r num(med(2024))` days in 2024. Additions and alterations issued in 2023
+  waited a typical `r num(k$alt_med23)` days, about a year.
+- **Fewer reviewed permits are being completed, while applications fell.**
+  Residential applications needing review fell from `r num(k$apps19)` in 2019
+  to `r num(k$apps23)` in 2023. Over the same years, residential permits issued
+  after review fell from `r num(k$out19)` to `r num(k$out23)`, about half. The
+  backlog grew because output fell, not because demand rose.
+- **Fewer applications finish within 180 days.** Of residential applications
+  needing review that were filed in 2019, `r pct(k$w180_19)` were issued within
+  180 days. For those filed in 2023, `r pct(k$w180_23)` were. This measure
+  counts each application by the year it was filed, so it is not distorted by
+  old applications finishing late.
+- **The line of waiting applications more than doubled.** About
+  `r num(k$open19)` residential applications needing review were still open on
+  January 1, 2019. On January 1, 2024, about `r num(k$open24)` were, easing
+  to about `r num(k$open25)` by January 1, 2025.
+- **Accessory dwelling units (ADUs) have slowed sharply.** ADUs add a home on
+  an existing lot. Of ADU applications filed in 2019, `r pct(k$adu_w180_19)`
+  were issued within 180 days; of those filed in 2023, `r pct(k$adu_w180_23)`
+  were. The typical ADU permit issued in 2024 (`r num(k$adu_n24)` permits)
+  waited `r num(k$adu_med24)` days, up from `r num(k$adu_med19)` in 2019.
+- **Most of the wait happens before reviews are finished, not at pickup.** In
+  2024, the typical residential electronic plan review took
+  `r num(med(2024, "rev"))` days from application until all reviews were
+  complete, then `r num(med(2024, "pickup"))` more days for the applicant to
+  pay and pick up the permit.
+- **Long waits are costly.** In 2023, `r num(k$delayed23)` residential permits
+  waited longer than 180 days, the normal processing time used by the state's
+  economists (DBEDT, 2025). The typical one waited `r num(k$over_wait23)` days,
+  or `r num(k$over_past23)` days past that point. Rising construction prices
+  during those extra days added an estimated `r usdm(k$cost23)` to
+  applicants' construction costs, often homeowners improving their own homes,
+  about `r usd(k$per_day23)` per permit for each extra day. The same estimate
+  for 2024 is `r usdm(k$cost24)`.
+
+### What this data script cannot show
+
+- **Which step or office is slowest.** A residential permit can be reviewed
+  by several offices (building, zoning, fire, wastewater, and others), and the
+  review period also includes time applicants spend correcting their plans.
+  The records show only when all reviews finished. This is the most important
+  open question, and one for DPP.
+- **Why output fell.** Possible factors include staff vacancies and turnover,
+  the move of more applications into electronic plan review in 2022,
+  disruption during COVID-19 in 2020–2021, simple work moving to instant
+  online permits, and changes in codes or procedures. These are questions to
+  test, not conclusions.
+- **The full size of recent waits.** Permits still pending are not counted.
+  `r num(k$pending24)` residential applications filed in 2024 were still in
+  plan review when the data was published (June 2025), so 2023–2024 waits are
+  likely understated.
+
+## Findings
+
+### How permits are processed
+
+```{r routes}
+route_year <- function(y) res |>
+  filter(issue_year == y) |>
+  group_by(route) |>
+  summarise(n = n(),
+            med = fmt_median(days_total),
+            over = scales::percent(mean(days_total > 180), accuracy = 1))
+
+full_join(route_year(2023), route_year(2024), by = "route",
+          suffix = c("_23", "_24")) |>
+  arrange(desc(n_24)) |>
+  knitr::kable(caption = "Residential permits by review route, issued in 2023 and 2024",
+               col.names = c("Review route",
+                             "2023 permits", "2023 median days (95% range)",
+                             "2023 share over 180 days",
+                             "2024 permits", "2024 median days (95% range)",
+                             "2024 share over 180 days"),
+               align = c("l", rep("r", 6)), format.args = list(big.mark = ","))
+```
+
+The range in parentheses is a 95% confidence range for the median.
+
+\* Fewer than 100 permits: treat the median as a rougher estimate.
+
+Third-party review in particular covers few permits, is chosen by applicants (so its projects may differ
+from those on other routes), and still needs DPP and other agency sign-off, so 
+its wait is not a fair comparison with other routes.
+
+### Wait times are rising
+
+```{r trend, fig.width = 8, fig.height = 4.5}
+trend <- eplan |>
+  filter(issue_year >= 2010, issue_year <= 2024) |>
+  group_by(issue_year) |>
+  summarise(Median = median(days_total),
+            `Slowest 10% (90th percentile)` = quantile(days_total, 0.90),
+            permits = n())
+
+trend |>
+  pivot_longer(c(Median, `Slowest 10% (90th percentile)`)) |>
+  ggplot(aes(issue_year, value, colour = name)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 1.5) +
+  scale_y_continuous(limits = c(0, NA), labels = scales::comma) +
+  scale_x_continuous(breaks = seq(2010, 2024, 2)) +
+  labs(x = "Year issued", y = "Days from application to issuance",
+       colour = NULL,
+       title = "Electronic plan review, private 1–2 family homes",
+       caption = "Source: City and County of Honolulu building permit data. 2025 excluded (partial year).") +
+  theme_minimal(base_size = 13) +
+  theme(legend.position = "top")
+```
+
+```{r trend-box, fig.width = 8, fig.height = 4.5}
+# Box = middle half of permits; line inside = median;
+# whiskers = 10th to 90th percentile (outliers beyond are not drawn)
+eplan |>
+  filter(issue_year %in% 2019:2024) |>
+  group_by(issue_year) |>
+  summarise(ymin   = quantile(days_total, 0.10),
+            lower  = quantile(days_total, 0.25),
+            middle = median(days_total),
+            upper  = quantile(days_total, 0.75),
+            ymax   = quantile(days_total, 0.90)) |>
+  ggplot(aes(factor(issue_year))) +
+  geom_boxplot(aes(ymin = ymin, lower = lower, middle = middle,
+                   upper = upper, ymax = ymax),
+               stat = "identity", width = 0.55, fill = "#cfe0f1") +
+  geom_hline(yintercept = 180, linetype = "dashed", colour = "#b03a2e") +
+  scale_y_continuous(limits = c(0, NA), labels = scales::comma) +
+  labs(x = "Year issued", y = "Days from application to issuance",
+       title = "How long residential electronic plan review took",
+       subtitle = "Box: middle half of permits. Line: median. Whiskers: 10th to 90th percentile.\nRed dashed line: 180 days, the normal processing time used by DBEDT (2025).",
+       caption = "Source: City and County of Honolulu building permit data.") +
+  theme_minimal(base_size = 13)
+```
+
+```{r trend-table}
+eplan |>
+  filter(issue_year %in% 2019:2024) |>
+  group_by(issue_year) |>
+  summarise(permits = n(),
+            median_days = median(days_total),
+            p90_days = quantile(days_total, 0.90),
+            share_over_180 = mean(days_total > 180),
+            median_review = median(days_review, na.rm = TRUE),
+            median_pickup = median(days_pickup, na.rm = TRUE)) |>
+  show_table(pct = "share_over_180",
+             caption = "Electronic plan review by year issued",
+             col_names = c("Year", "Permits", "Median days",
+                           "Slowest 10% (days)", "Share over 180 days",
+                           "Median city review (days)",
+                           "Median pickup after review (days)"))
+```
+
+### Workload and completed reviews
+
+```{r workload}
+apps <- p |> is_res() |>
+  filter(route != "Online (same day)", app_year %in% 2017:2024) |>
+  count(year = app_year, name = "applications")
+done <- res |>
+  filter(route != "Online (same day)", issue_year %in% 2017:2024) |>
+  count(year = issue_year, name = "issued")
+left_join(apps, done, by = "year") |>
+  mutate(year = as.character(year)) |>
+  show_table(caption = "Residential permits needing review: applications received and permits issued, by year",
+             col_names = c("Year", "Applications received (by year applied)",
+                           "Permits issued after review (by year issued)"))
+```
+
+Applications are counted in the year they were filed and permits in the year
+they were issued, so the two columns describe different permits. Some 2023–2024
+applications were still pending in June 2025.
+
+### Waits within the same type of work
+
+Because the mix of review routes changed over time, this table compares
+like with like: new homes and additions/alterations, which always need review.
+
+```{r within-type}
+res |>
+  filter(issue_year %in% 2019:2024,
+         work_type %in% c("New building", "Addition/alteration")) |>
+  group_by(issue_year, work_type) |>
+  summarise(n = n(), med = fmt_median(days_total), .groups = "drop") |>
+  pivot_wider(names_from = work_type, values_from = c(n, med)) |>
+  select(issue_year, `n_New building`, `med_New building`,
+         `n_Addition/alteration`, `med_Addition/alteration`) |>
+  mutate(issue_year = as.character(issue_year)) |>
+  knitr::kable(caption = "Residential permits by year issued: new homes and additions/alterations",
+               col.names = c("Year", "New homes: permits",
+                             "New homes: median days (95% range)",
+                             "Additions/alterations: permits",
+                             "Additions/alterations: median days (95% range)"),
+               align = c("l", rep("r", 4)), format.args = list(big.mark = ","))
+```
+
+### Accessory dwelling units (ADUs)
+
+ADUs are additional homes on an existing residential lot. Their permits are
+reviewed with other one- and two-family work. This table uses DPP's ADU flag
+in the permit records; each ADU permit adds about one housing unit.
+
+```{r adu}
+adu_by_issue <- res |>
+  filter(accessorydwellingunitadu %in% TRUE, issue_year %in% 2017:2024) |>
+  group_by(year = issue_year) |>
+  summarise(issued = n(), med = fmt_median(days_total),
+            over = scales::percent(mean(days_total > 180), accuracy = 1))
+
+adu_by_filed <- apps_review |>
+  filter(accessorydwellingunitadu %in% TRUE, app_year %in% 2017:2024) |>
+  group_by(year = app_year) |>
+  summarise(filed = n(),
+            w180 = scales::percent(mean(!is.na(issued) & days_total <= 180),
+                                   accuracy = 1))
+
+full_join(adu_by_issue, adu_by_filed, by = "year") |>
+  mutate(year = as.character(year)) |>
+  knitr::kable(caption = "ADU permits by year",
+               col.names = c("Year", "ADU permits issued",
+                             "Median days (95% range)", "Share over 180 days",
+                             "ADU applications filed",
+                             "Of those filed, issued within 180 days"),
+               align = c("l", rep("r", 5)), format.args = list(big.mark = ","))
+```
+
+The left columns group permits by the year they were issued; the right columns
+group applications by the year they were filed (cancelled and denied
+applications left out).
+
+### By year applied, and the backlog
+
+Grouping by the year a permit was *issued* mixes in old applications that
+happened to finish that year. Grouping by the year an application was *filed*
+avoids this. The share issued within 180 days is shown because it can be
+measured fully for every year through 2024 (each of those applications had at
+least 180 days before the data ends). Cancelled and denied applications are
+left out.
+
+```{r by-app-year}
+# apps_review and open_on() are defined in the key-numbers chunk
+apps_review |>
+  filter(app_year %in% 2017:2024) |>
+  group_by(app_year) |>
+  summarise(applications = n(),
+            within_180 = mean(!is.na(issued) & days_total <= 180),
+            still_open = sum(is.na(issued))) |>
+  show_table(pct = "within_180",
+             caption = "Residential applications needing review, by year filed",
+             col_names = c("Year filed", "Applications",
+                           "Issued within 180 days", "Still open (June 2025)"))
+```
+
+```{r backlog}
+tibble(year = 2018:2025) |>
+  mutate(open_at_start = map_int(year, open_on)) |>
+  mutate(year = as.character(year)) |>
+  show_table(caption = "Residential applications still open on January 1 of each year",
+             col_names = c("Year", "Applications open on January 1"))
+```
+
+This counts applications already waiting when each year began: the line a new
+application joins. It leaves out applications later cancelled, because the data
+does not record when they were cancelled, so it is a low count.
+
+### Same-day online permits by type of work
+
+```{r online-by-type}
+res |>
+  filter(issue_year %in% c(2019, 2023, 2024)) |>
+  group_by(work_type, issue_year) |>
+  summarise(share = mean(route == "Online (same day)"), .groups = "drop") |>
+  mutate(share = scales::percent(share, accuracy = 1)) |>
+  pivot_wider(names_from = issue_year, values_from = share) |>
+  knitr::kable(caption = "Share of residential permits issued online the same day, by type of work",
+               col.names = c("Type of work", "2019", "2023", "2024"),
+               align = c("l", "r", "r", "r"))
+```
+
+### By all type of work
+
+```{r work-type}
+res |>
+  filter(issue_year == 2023) |>
+  group_by(work_type) |>
+  summarise(permits = n(),
+            median_days = median(days_total),
+            share_over_180 = mean(days_total > 180),
+            mean_value = mean(value, na.rm = TRUE)) |>
+  show_table(pct = "share_over_180", dollars = "mean_value",
+             caption = "Residential permits issued in 2023, by type of work",
+             col_names = c("Type of work", "Permits", "Median days",
+                           "Share over 180 days", "Average project value"))
+```
+
+### Cost of delay
+
+DBEDT (2025) estimates the cost of delay as the rise in construction prices
+while a project waits beyond a normal 180-day processing period:
+cost = project value × ((1 + r/365)^(days beyond 180) − 1), with r = 4.9% per
+year, DBEDT's 2023 Honolulu rate derived from the Rider Levett Bucknall (RLB)
+Construction Cost Index. We apply the same rate to every year; DBEDT used 4.7%
+for 2022. For comparison, RLB's own fourth-quarter 2023 report shows Honolulu
+costs rising 5.18% from October 2022 to October 2023, so 4.9% is, if anything,
+slightly low. This method leaves out loan interest, rent, and other
+costs, so it is a low estimate.
+
+```{r delay-cost}
+res |>
+  filter(issue_year %in% 2019:2024) |>
+  group_by(issue_year) |>
+  summarise(permits = n(),
+            delayed = sum(delay_days > 0, na.rm = TRUE),
+            total_cost = sum(delay_cost, na.rm = TRUE),
+            per_day = sum(delay_cost, na.rm = TRUE) / sum(delay_days, na.rm = TRUE)) |>
+  show_table(dollars = c("total_cost", "per_day"),
+             caption = "Estimated delay cost, residential permits, by year issued",
+             col_names = c("Year", "Permits issued", "Permits over 180 days",
+                           "Total delay cost", "Cost per permit per delay day"))
+```
+
+This counts only higher construction prices. It leaves out other costs of
+waiting: loan interest, rent or temporary housing while a home cannot be used,
+contractors' idle time and rescheduling, and fees and property taxes the city
+collects later. The true cost of delay is higher.
+
+### Applications not yet issued
+
+```{r pending}
+p |>
+  is_res() |>
+  filter(is.na(issued), app_year >= 2019) |>
+  mutate(status = case_when(
+    statusdescription %in% c("Plans review in progress", "Start", "Working")
+      ~ "Still in review",
+    statusdescription == "Permit approved to issue" ~ "Approved, not picked up",
+    str_detect(statusdescription, "Cancelled") ~ "Cancelled",
+    statusdescription == "Denied" ~ "Denied",
+    TRUE ~ "Other")) |>
+  count(app_year, status) |>
+  pivot_wider(names_from = status, values_from = n, values_fill = 0) |>
+  select(app_year, any_of(c("Still in review", "Approved, not picked up",
+                            "Cancelled", "Denied", "Other"))) |>
+  show_table(caption = "Residential applications with no permit issued, by year applied (as of June 2025)",
+             col_names = c("Year applied", "Still in review",
+                           "Approved, not picked up", "Cancelled", "Denied",
+                           "Other"))
+```
+
+### Housing units waiting in open applications
+
+Many waiting applications would add homes, often accessory dwelling units
+(ADUs). This counts the housing units listed on applications that were still
+open when the data was published: in review, just started, or approved but not
+yet picked up. Cancelled and denied applications are excluded.
+
+```{r units-waiting}
+units_open <- p |>
+  is_res() |>
+  filter(is.na(issued),
+         statusdescription %in% c("Plans review in progress", "Start",
+                                  "Working", "Permit approved to issue"),
+         numunitsadd > 0)
+
+units_open |>
+  group_by(app_year) |>
+  summarise(applications = n(), units = sum(numunitsadd)) |>
+  bind_rows(summarise(units_open, app_year = NA, applications = n(),
+                      units = sum(numunitsadd))) |>
+  mutate(app_year = if_else(is.na(app_year), "Total", as.character(app_year))) |>
+  show_table(caption = "Housing units on residential applications still open in June 2025, by year applied",
+             col_names = c("Year applied", "Applications adding units", "Housing units"))
+```
+
+## Limits of this analysis
+
+- **No breakdown by reviewing agency.** The data shows when all reviews
+  finished, not which review (building, zoning, fire, wastewater) took longest.
+- **Recent years look faster than they were.** Applications still pending are
+  excluded from wait times, so 2023–2024 figures are likely underestimates.
+- **Some labels are unconfirmed.** "Auto. approval" permits had long waits,
+  which suggests the label does not mean what it appears to. This is a question for DPP.
+- **More permits now go through electronic plan review.** Its volume grew from
+  815 permits in 2019 to 3,175 in 2024, while the "Auto. approval" routes
+  shrank. Part of the rise in its wait times may come from this shift in which
+  projects use it, not only from slower review.
+- **Project values are applicants' estimates.** The delay-cost estimate
+  depends on them and on a single construction price rate.
+- **The data ends before HNL Build and CivCheck.** It cannot show whether the
+  August 2025 system change shortened waits.
+- **This report measures; it does not predict.** It does not estimate how much
+  any policy would shorten waits. Those estimates rely on assumptions and are
+  kept in a separate spreadsheet model.
+
+### Common misreadings
+
+- **"CivCheck has fixed this."** CivCheck checks plans before they are
+  submitted; a person at DPP still reviews every plan. This data ends before
+  CivCheck was in wide use, so it cannot test the tool's effect. Time spent in
+  CivCheck is also not counted in official processing times.
+- **"Third-party review is the problem."** It covered 41 residential permits in
+  2023, and applicants choose it, so its projects may differ from those on
+  other routes. Too few, and possibly too different, to compare.
+- **"The city is just slow."** Applications needing review fell while
+  completed reviews fell faster, more simple work moved to instant online
+  permits, and several offices and the applicant all share the review period.
+  The data points to limited capacity, and cannot by itself say why.
+
+## References
+
+City and County of Honolulu. (2025). *Building permits, January 1, 2005 thru
+June 30, 2025* [Data set]. data.honolulu.gov.
+https://catalog.data.gov/dataset/building-permits-january-1-2005-thru-december-31-2019
+
+Department of Planning and Permitting. (2026). *DPP to require CivCheck for
+eligible residential projects beginning Sept. 1*. City and County of Honolulu.
+https://www.honolulu.gov/dpp/dpp-to-require-civcheck-for-eligible-residential-projects-beginning-sept-1/
+
+Hawaiʻi Department of Business, Economic Development & Tourism, Research and
+Economic Analysis Division. (2025, May). *Assessing the cost of building permit
+delays in Honolulu: 2022–2023*.
+https://files.hawaii.gov/dbedt/economic/reports/building_permit_delays.pdf
+
+Honolulu Civil Beat. (2026, June). *Honolulu building permits moving faster for
+homes, slower for businesses*.
+https://civilbeat.org/2026/06/honolulu-building-permits-moving-faster-for-homes-slower-for-businesses/
+
+Rider Levett Bucknall. (2023). *North America quarterly construction cost
+report: Fourth quarter 2023*.
+https://rlb.com/americas/wp-content/uploads/sites/4/2023/04/Q4-2023-QCR-Updated.pdf
+
+San Francisco Department of Building Inspection. (n.d.). *Building construction
+type definitions*. https://sf.gov/information/building-construction-type-definitions
+
+## Appendix
+
+### A. Codebook
+
+Meanings marked (?) are from extrapolated reading and are not confirmed by DPP.
+"Not reported" in any table means the field was blank in the city's data.
+
+| Column | Meaning |
+|---|---|
+| `createddate` | Application date. Matches DBEDT (2025) Table 6 for 2023 |
+| `datereviewscompleted` | Date all city reviews finished |
+| `issuedate` | Date permit issued. Blank = not issued (pending, cancelled, denied) |
+| `estimatedvalueofwork` | Applicant's estimated project value. Matches DBEDT totals |
+| `acceptedvalue` | Value accepted by DPP (?). Can differ from the estimate |
+| `occupancygroupassessed` | Building use, e.g. "01 - Single Family" |
+| `occupancygroupcategory` | Building-code occupancy class. R-3 = 1–2 family dwelling |
+| `ownershipassessed` | Private or public |
+| `processreviewtype` | Review route, e.g. "On-Line", "ELECTRONIC PLAN REVIEW" |
+| `locationpermitissued` | Where the permit was issued. Plain-language labels in Appendix D |
+| `statusdescription` / `statusid` | Current permit status (text / code) |
+| `buildingpermittype` | Census-style work category, e.g. "4 - Addition, alteration or repair" |
+| `typesofconstructionactual` | Building construction type (fire resistance of the structure). Plain-language labels in Appendix D |
+| `shellonly` | Permit for the building shell without interior finish (?) |
+| `curbingtypes` / `sidewalktypes` | Curb or sidewalk work in the public right-of-way (?) |
+| Y/N columns | `newbuilding`, `addition`, `alteration`, `repair`, `solar`, `ohana`, `accessorydwellingunitadu`, and others |
+
+### B. Check against published state figures
+
+DBEDT (2025) Table 6 reports, for 2023: single family 12,414 permits,
+$550,986,015, 66 days on average; two family 313 permits, $38,684,241,
+266 days. For 2022: single family 11,592; two family 258.
+
+```{r validate}
+res |>
+  filter(issue_year %in% 2022:2023) |>
+  group_by(issue_year, occupancygroupassessed) |>
+  summarise(permits = n(),
+            total_value = sum(value, na.rm = TRUE),
+            mean_days = mean(days_total),
+            .groups = "drop") |>
+  show_table(dollars = "total_value",
+             caption = "Counts compared with DBEDT Table 6",
+             col_names = c("Year", "Occupancy", "Permits", "Total value",
+                           "Average days"))
+```
+
+The 2022 counts differ by a few permits, likely because records were updated
+after DBEDT drew its data.
+
+### C. Data cleaning
+
+```{r cleaning}
+tibble(
+  Conversion = c("Y / N → TRUE / FALSE", "Yes / No → TRUE / FALSE",
+                 "Text ($, commas) → number"),
+  Columns    = c(str_c(yn_cols, collapse = ", "),
+                 str_c(yesno_cols, collapse = ", "),
+                 str_c(num_cols, collapse = ", ")),
+  Count      = c(length(yn_cols), length(yesno_cols), length(num_cols))
+) |>
+  show_table(caption = "Columns converted during cleaning")
+
+p |>
+  summarise(Records = n(),
+            `Missing application date` = sum(is.na(created)),
+            `No issue date` = sum(is.na(issued)),
+            `Negative wait times` = sum(days_total < 0, na.rm = TRUE),
+            `Missing project value` = sum(is.na(value))) |>
+  show_table(caption = "Data-quality checks, all records")
+```
+
+### D. Values in the category columns
+
+```{r inspect, results = "asis"}
+cat_cols <- c("processreviewtype", "statusdescription", "buildingpermittype",
+              "locationpermitissued", "occupancygroupassessed",
+              "ownershipassessed", "typesofconstructionactual")
+
+lookups <- list(typesofconstructionactual = construction_lookup,
+                locationpermitissued      = location_lookup)
+
+walk(cat_cols, \(col) {
+  tab <- permits_raw |> count(value = .data[[col]], sort = TRUE)
+  if (col %in% names(lookups)) {
+    tab <- tab |>
+      left_join(lookups[[col]], by = c("value" = "code")) |>
+      relocate(n, .after = last_col())
+  }
+  tab |>
+    mutate(value = replace_na(value, "Not reported")) |>
+    show_table(caption = col,
+               col_names = c("Value in data",
+                             setdiff(names(tab), c("value", "n")),
+                             "Records")) |>
+    print()
+  cat("\n\n")
+})
+```
+
+### E. Data preparation code
+
+```{r prep-code, ref.label = "prep", eval = FALSE, echo = TRUE}
+```
