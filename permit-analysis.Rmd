@@ -1,4 +1,4 @@
----
+  ---
 title: "Honolulu Residential Building Permit Wait Times, 2019–2024"
 subtitle: "Before the August 2025 switch to HNL Build"
 author: "Anthony Zhong, University of Hawaii at Manoa (PLAN 495)"
