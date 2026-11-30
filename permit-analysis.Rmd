@@ -1,4 +1,4 @@
-  ---
+---
 title: "Honolulu Residential Building Permit Wait Times, 2019–2024"
 subtitle: "Before the August 2025 switch to HNL Build"
 author: "Anthony Zhong, University of Hawaii at Manoa (PLAN 495)"
@@ -779,6 +779,19 @@ units_open |>
   completed reviews fell faster, more simple work moved to instant online
   permits, and several offices and the applicant all share the review period.
   The data points to limited capacity, and cannot by itself say why.
+
+## Files
+
+These files are in the same place as this page:
+
+- [**retention-model.xlsx**](retention-model.xlsx): the spreadsheet behind the
+  policy memo's cost and results estimates (raise cost, turnover, days saved,
+  and savings to applicants). Inputs are on the *Inputs* tab; each is marked as
+  sourced or as our guess, so readers can change them and see the results update.
+- [**permit-analysis.Rmd**](permit-analysis.Rmd): the R code that produced this
+  page. It reads the city's permit data set, listed under References. That file
+  is too large to post here (about 320 MB), so download it from the city's
+  open data site.
 
 ## References
 
